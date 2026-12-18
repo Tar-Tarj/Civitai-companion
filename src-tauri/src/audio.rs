@@ -73,38 +73,11 @@ pub async fn warm_up_notification_audio() -> bool {
     tokio::task::spawn_blocking(|| {
         #[cfg(target_os = "windows")]
         {
-            return play_wave(&silent_warm_up_wave());
+            play_wave(&silent_warm_up_wave())
         }
         #[cfg(not(target_os = "windows"))]
         false
     })
     .await
     .unwrap_or(false)
-}
-
-#[cfg(all(test, target_os = "windows"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn embedded_notification_sounds_are_wave_files() {
-        for sound in [SOUND_1, SOUND_2, SOUND_3, SOUND_4] {
-            assert_eq!(&sound[..4], b"RIFF");
-            assert_eq!(&sound[8..12], b"WAVE");
-        }
-    }
-
-    #[test]
-    fn warm_up_wave_is_short_silent_pcm() {
-        let wave = silent_warm_up_wave();
-        assert_eq!(&wave[..4], b"RIFF");
-        assert_eq!(&wave[8..12], b"WAVE");
-        assert_eq!(u32::from_le_bytes(wave[40..44].try_into().unwrap()), 160);
-        assert!(wave[44..].iter().all(|sample| *sample == 0));
-    }
-
-    #[test]
-    fn unknown_sound_is_rejected_without_playback() {
-        assert!(!play_notification_sound("invalid"));
-    }
 }

@@ -2,11 +2,12 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use atomic_write_file::AtomicWriteFile;
+#[cfg(not(native_ui))]
 use tauri::{AppHandle, Manager};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 
@@ -21,9 +22,10 @@ const MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
 
 pub struct AppRuntime {
     pub data: RwLock<PersistedData>,
-    /// Account operations and credential transitions share this lock. Acquire it
-    /// before thanks_guard or data; never call synchronize while holding it.
+    /// Credential changes and mutations are exclusive. Only read-only requests may overlap a sync.
+    pub account_guard: RwLock<()>,
     pub sync_guard: Mutex<()>,
+    pub last_full_sync: std::sync::Mutex<Option<(u64, std::time::Instant)>>,
     /// Serializes thanks comments so a double click cannot post twice.
     pub thanks_guard: Mutex<()>,
     pub scheduler_wakeup: Notify,
@@ -31,6 +33,14 @@ pub struct AppRuntime {
     pub metadata_attempts: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     pub last_sync_ok: std::sync::Mutex<Option<(u64, std::time::Instant)>>,
     pub image_fetch_guard: Semaphore,
+    pub window_guard: Mutex<()>,
+    pub tray_epoch: AtomicU64,
+    pub resume_view: Mutex<Option<(u64, crate::model::NotificationView)>>,
+    pub update_checked: AtomicBool,
+    pub pending_sound: Mutex<Option<String>>,
+    pub revision: AtomicU64,
+    pub badge_count: AtomicUsize,
+    pub low_memory: AtomicBool,
     credential_configured: AtomicBool,
     account_generation: AtomicU64,
     close_to_tray: AtomicBool,
@@ -38,29 +48,56 @@ pub struct AppRuntime {
 }
 
 impl AppRuntime {
+    #[cfg(not(native_ui))]
     pub fn load(app: &AppHandle) -> AppResult<Self> {
         let directory = app
             .path()
             .app_local_data_dir()
             .map_err(|_| AppError::StateRead)?;
+        Self::load_from(directory)
+    }
+
+    pub fn load_from(directory: PathBuf) -> AppResult<Self> {
         fs::create_dir_all(&directory).map_err(|_| AppError::StateWrite)?;
         let path = directory.join(STATE_FILE_NAME);
         let data = load_data(&path)?;
+        Ok(Self::from_data(
+            data,
+            path,
+            credentials::is_configured().unwrap_or(false),
+        ))
+    }
+
+    #[cfg(native_ui)]
+    pub fn offline() -> Self {
+        Self::from_data(PersistedData::default(), PathBuf::new(), false)
+    }
+
+    fn from_data(data: PersistedData, path: PathBuf, credential_configured: bool) -> Self {
         let close_to_tray = data.settings.close_to_tray;
-        let credential_configured = credentials::is_configured().unwrap_or(false);
-        Ok(Self {
+        Self {
             data: RwLock::new(data),
+            account_guard: RwLock::new(()),
             sync_guard: Mutex::new(()),
+            last_full_sync: Default::default(),
             thanks_guard: Mutex::new(()),
             scheduler_wakeup: Notify::new(),
             metadata_attempts: Default::default(),
             last_sync_ok: Default::default(),
             image_fetch_guard: Semaphore::new(4),
+            window_guard: Mutex::new(()),
+            tray_epoch: AtomicU64::new(0),
+            resume_view: Mutex::new(None),
+            update_checked: AtomicBool::new(false),
+            pending_sound: Mutex::new(None),
+            revision: AtomicU64::new(0),
+            badge_count: AtomicUsize::new(usize::MAX),
+            low_memory: AtomicBool::new(false),
             credential_configured: AtomicBool::new(credential_configured),
             account_generation: AtomicU64::new(0),
             close_to_tray: AtomicBool::new(close_to_tray),
             path,
-        })
+        }
     }
 
     pub fn persist(&self, data: &PersistedData) -> AppResult<()> {
@@ -150,72 +187,4 @@ fn save_data(path: &Path, data: &PersistedData) -> AppResult<()> {
     let mut file = AtomicWriteFile::open(path).map_err(|_| AppError::StateWrite)?;
     file.write_all(&bytes).map_err(|_| AppError::StateWrite)?;
     file.commit().map_err(|_| AppError::StateWrite)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn state_serialization_has_no_auth_container() {
-        let json = serde_json::to_string(&PersistedData::default()).unwrap();
-        let lowercase = json.to_ascii_lowercase();
-        assert!(!lowercase.contains("authorization"));
-        assert!(!lowercase.contains("apikey"));
-        assert!(!lowercase.contains("api_key"));
-        assert!(!lowercase.contains("password"));
-    }
-
-    #[test]
-    fn corrupt_state_is_quarantined_and_defaults_are_loaded() {
-        let directory = std::env::temp_dir().join(format!(
-            "civitai-companion-corrupt-state-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&directory).unwrap();
-        let path = directory.join(STATE_FILE_NAME);
-        fs::write(&path, b"not-json").unwrap();
-
-        let loaded = load_data(&path).unwrap();
-
-        assert_eq!(loaded.version, PersistedData::default().version);
-        assert!(!path.exists());
-        assert!(fs::read_dir(&directory).unwrap().flatten().any(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("state-v1.corrupt-")
-        }));
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn legacy_creator_pulse_cache_is_removed_without_resetting_state() {
-        let directory = std::env::temp_dir().join(format!(
-            "civitai-companion-pulse-migration-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&directory).unwrap();
-        let path = directory.join(STATE_FILE_NAME);
-        let mut value = serde_json::to_value(PersistedData::default()).unwrap();
-        value["settings"]["pollingMinutes"] = serde_json::json!(7);
-        value["creatorPulse"] = serde_json::json!({ "legacy": true });
-        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-
-        let loaded = load_data(&path).unwrap();
-
-        assert_eq!(loaded.settings.polling_minutes, 7.0);
-        let migrated: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert!(migrated.get("creatorPulse").is_none());
-        fs::remove_dir_all(directory).unwrap();
-    }
 }

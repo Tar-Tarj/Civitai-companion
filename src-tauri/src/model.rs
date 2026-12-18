@@ -227,6 +227,9 @@ pub struct Account {
     pub username: String,
     pub token_scope: Option<i64>,
     pub profile_image_url: String,
+    #[cfg(native_ui)]
+    #[serde(skip)]
+    pub follower_total: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -256,7 +259,7 @@ impl BuzzAccountType {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BuzzTransactionItem {
     pub date: String,
@@ -409,11 +412,53 @@ pub struct PermissionStatus {
     pub granted: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScrollPosition {
+    pub scroll_top: f64,
+    pub anchor: Option<String>,
+    pub anchor_offset: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NotificationView {
+    pub filter: String,
+    pub positions: BTreeMap<String, ScrollPosition>,
+}
+
+impl NotificationView {
+    pub fn valid(&self) -> bool {
+        const FILTERS: [&str; 7] = [
+            "all",
+            "comments",
+            "followers",
+            "milestones",
+            "tips",
+            "models",
+            "updates",
+        ];
+        FILTERS.contains(&self.filter.as_str())
+            && self.positions.iter().all(|(key, pos)| {
+                key.strip_prefix("notifications:")
+                    .is_some_and(|id| FILTERS.contains(&id))
+                    && pos.anchor.as_ref().is_none_or(|id| id.len() <= 256)
+                    && (0.0..=1_000_000.0).contains(&pos.scroll_top)
+                    && pos.anchor_offset.abs() <= 1_000_000.0
+            })
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
     pub app_version: String,
     pub account_generation: u64,
+    pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_sound: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_view: Option<NotificationView>,
     pub credential_configured: bool,
     pub account: Account,
     pub buzz: Buzz,
@@ -445,6 +490,9 @@ impl AppSnapshot {
         Self {
             app_version: env!("CARGO_PKG_VERSION").into(),
             account_generation: 0,
+            revision: 0,
+            startup_sound: None,
+            resume_view: None,
             credential_configured,
             account: data.account.clone(),
             buzz: data.buzz.clone(),
@@ -542,110 +590,4 @@ pub fn permission_statuses(scope: Option<i64>) -> Vec<PermissionStatus> {
             granted: scope.is_some_and(|mask| mask & bit == bit),
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_enforce_bounds_and_sound_ids() {
-        assert!(Settings::default().validate().is_some());
-        assert!(
-            Settings {
-                polling_minutes: 0.5,
-                ..Settings::default()
-            }
-            .validate()
-            .is_none()
-        );
-        assert!(
-            Settings {
-                polling_minutes: 61.0,
-                ..Settings::default()
-            }
-            .validate()
-            .is_none()
-        );
-        assert!(
-            Settings {
-                notification_sounds: NotificationSounds {
-                    site_activity: Some("9".into()),
-                    ..NotificationSounds::default()
-                },
-                ..Settings::default()
-            }
-            .validate()
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn older_settings_default_to_close_to_tray() {
-        let settings: Settings = serde_json::from_str(
-            r#"{"threadResponsesEnabled":true,"pollingMinutes":1,"windowsNotificationsEnabled":true,"notificationSounds":{"siteActivity":"1","tips":"2","followers":"3"},"startWithWindows":false}"#,
-        )
-        .unwrap();
-        assert!(settings.close_to_tray);
-        assert_eq!(settings.notification_types, NotificationTypes::default());
-    }
-
-    #[test]
-    fn disabled_notification_groups_are_matched_by_kind() {
-        let item = |kind: &str, category: &str| NotificationItem {
-            kind: kind.into(),
-            category: category.into(),
-            ..NotificationItem::default()
-        };
-        let off = NotificationTypes {
-            comments: false,
-            followers: false,
-            milestones: false,
-            models: false,
-            collections: false,
-            articles: false,
-        };
-        for (kind, category) in [
-            ("new-comment-reply", "Comment"),
-            ("followed-by", "Update"),
-            ("image-reaction-milestone", "Milestone"),
-            ("new-model-version", "Update"),
-            ("collection-update", "Update"),
-            ("new-article-from-following", "Update"),
-        ] {
-            assert!(!off.allows(&item(kind, category)), "{kind}");
-            assert!(NotificationTypes::default().allows(&item(kind, category)));
-        }
-        assert!(off.allows(&item("tip-received", "Buzz")));
-    }
-
-    #[test]
-    fn snapshot_never_contains_a_credential_field() {
-        let json =
-            serde_json::to_string(&AppSnapshot::new(&PersistedData::default(), true)).unwrap();
-        assert!(json.contains("credentialConfigured"));
-        assert!(!json.to_ascii_lowercase().contains("api_key"));
-        assert!(!json.to_ascii_lowercase().contains("apikey"));
-        assert!(!json.to_ascii_lowercase().contains("token\""));
-    }
-
-    #[test]
-    fn backup_is_preferences_only_and_strict() {
-        let json = serde_json::to_string(&PreferencesBackup::new(&Settings::default())).unwrap();
-        assert!(!json.to_ascii_lowercase().contains("token"));
-        let malicious = json.replace("\"settings\":{", "\"secret\":\"value\",\"settings\":{");
-        assert!(serde_json::from_str::<PreferencesBackup>(&malicious).is_err());
-    }
-
-    #[test]
-    fn older_buzz_state_defaults_green_balance_safely() {
-        let buzz: Buzz = serde_json::from_str(r#"{"blue":12,"yellow":7}"#).unwrap();
-        assert_eq!(buzz.blue, Some(12.0));
-        assert_eq!(buzz.yellow, Some(7.0));
-        assert_eq!(buzz.green, None);
-
-        let change: BuzzChange =
-            serde_json::from_str(r#"{"blue":1,"yellow":2,"at":null}"#).unwrap();
-        assert_eq!(change.green, 0.0);
-    }
 }

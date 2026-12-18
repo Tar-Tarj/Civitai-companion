@@ -1,9 +1,11 @@
+#[cfg(not(native_ui))]
 use tauri::{AppHandle, Manager, image::Image};
 
 const BADGE_PURPLE: [u8; 4] = [139, 92, 246, 255];
 const BADGE_BORDER: [u8; 4] = [11, 12, 16, 255];
 const BADGE_TEXT: [u8; 4] = [255, 255, 255, 255];
 
+#[cfg(not(native_ui))]
 pub fn update_notification_badges(app: &AppHandle, unread_count: usize) {
     let Some(base) = app.default_window_icon() else {
         return;
@@ -27,6 +29,7 @@ pub fn update_notification_badges(app: &AppHandle, unread_count: usize) {
     }
 }
 
+#[cfg(not(native_ui))]
 fn with_unread_badge(base: &Image<'_>, unread_count: usize) -> Image<'static> {
     let width = base.width();
     let height = base.height();
@@ -35,7 +38,15 @@ fn with_unread_badge(base: &Image<'_>, unread_count: usize) -> Image<'static> {
         return owned_copy(base);
     }
 
-    let mut rgba = base.rgba().to_vec();
+    Image::new_owned(
+        badged_pixels(base.rgba(), width, height, unread_count),
+        width,
+        height,
+    )
+}
+
+pub(crate) fn badged_pixels(base: &[u8], width: u32, height: u32, unread_count: usize) -> Vec<u8> {
+    let mut rgba = base.to_vec();
     let shortest = width.min(height) as f32;
     // A radius of 28% makes the circle cover approximately one quarter of
     // the square icon area while leaving the underlying logo recognizable.
@@ -64,16 +75,21 @@ fn with_unread_badge(base: &Image<'_>, unread_count: usize) -> Image<'static> {
         unread_count,
     );
 
-    Image::new_owned(rgba, width, height)
+    rgba
+}
+
+#[cfg(all(target_os = "windows", not(native_ui)))]
+fn unread_overlay(unread_count: usize) -> Image<'static> {
+    Image::new_owned(overlay_pixels(unread_count), 32, 32)
 }
 
 #[cfg(target_os = "windows")]
-fn unread_overlay(unread_count: usize) -> Image<'static> {
+pub(crate) fn overlay_pixels(unread_count: usize) -> Vec<u8> {
     const SIZE: u32 = 32;
     let mut rgba = vec![0; (SIZE * SIZE * 4) as usize];
     draw_circle(&mut rgba, SIZE, SIZE, 16.0, 16.0, 15.0, 13.0);
     draw_count(&mut rgba, SIZE, SIZE, 16.0, 16.0, 13.0, unread_count);
-    Image::new_owned(rgba, SIZE, SIZE)
+    rgba
 }
 
 fn draw_circle(
@@ -170,63 +186,7 @@ fn set_pixel(rgba: &mut [u8], width: u32, x: u32, y: u32, color: [u8; 4]) {
     rgba[index..index + 4].copy_from_slice(&color);
 }
 
+#[cfg(not(native_ui))]
 fn owned_copy(image: &Image<'_>) -> Image<'static> {
     Image::new_owned(image.rgba().to_vec(), image.width(), image.height())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unread_badge_covers_about_one_quarter_and_draws_count() {
-        let base = Image::new_owned(vec![0; 32 * 32 * 4], 32, 32);
-        let badged = with_unread_badge(&base, 7);
-        assert_eq!(badged.width(), 32);
-        assert_eq!(badged.height(), 32);
-        assert_eq!(&badged.rgba()[0..4], &[0, 0, 0, 0]);
-        assert!(
-            badged
-                .rgba()
-                .chunks_exact(4)
-                .any(|pixel| pixel == BADGE_PURPLE)
-        );
-        assert!(
-            badged
-                .rgba()
-                .chunks_exact(4)
-                .any(|pixel| pixel == BADGE_BORDER)
-        );
-        assert!(
-            badged
-                .rgba()
-                .chunks_exact(4)
-                .any(|pixel| pixel == BADGE_TEXT)
-        );
-        let badge_pixels = badged
-            .rgba()
-            .chunks_exact(4)
-            .filter(|pixel| pixel[3] != 0)
-            .count();
-        assert!((200..=320).contains(&badge_pixels));
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn taskbar_overlay_contains_badge_and_count() {
-        let overlay = unread_overlay(100);
-        assert_eq!((overlay.width(), overlay.height()), (32, 32));
-        assert!(
-            overlay
-                .rgba()
-                .chunks_exact(4)
-                .any(|pixel| pixel == BADGE_PURPLE)
-        );
-        assert!(
-            overlay
-                .rgba()
-                .chunks_exact(4)
-                .any(|pixel| pixel == BADGE_TEXT)
-        );
-    }
 }

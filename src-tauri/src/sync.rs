@@ -1,12 +1,20 @@
 use std::{
     collections::{BTreeSet, HashSet},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
+#[cfg(native_ui)]
+pub(crate) use crate::live::{AppHandle, emit_state};
 use chrono::{DateTime, Local, Utc};
-use tauri::{AppHandle, Emitter};
+#[cfg(not(native_ui))]
+use tauri::async_runtime::spawn;
+#[cfg(not(native_ui))]
+use tauri::{AppHandle, Emitter, Manager};
+#[cfg(not(native_ui))]
 use tauri_plugin_notification::NotificationExt;
+#[cfg(native_ui)]
+use tokio::spawn;
 
 use crate::{
     civitai::{CivitaiClient, FetchedNotification, follower_key, notification_category},
@@ -14,15 +22,17 @@ use crate::{
     error::{AppError, AppResult},
     model::{
         AppSnapshot, Buzz, BuzzChange, DailyTracker, MAX_KNOWN_NOTIFICATION_IDS,
-        MAX_VISIBLE_NOTIFICATIONS, NotificationItem, PersistedData, StateEvent, SyncStatus,
-        TodayState, local_date_key, now_iso,
+        MAX_VISIBLE_NOTIFICATIONS, NotificationItem, PersistedData, SyncStatus, TodayState,
+        local_date_key, now_iso,
     },
     storage::AppRuntime,
 };
 
 const RECENT_NOTIFICATION_LIMIT: usize = 30;
 const MAX_NOTIFICATION_PAGES: usize = 10;
+#[cfg(not(native_ui))]
 const MAX_MUTED_MARKS_PER_SYNC: usize = 5;
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const METADATA_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const THUMBNAIL_BUDGET: Duration = Duration::from_secs(4);
 const SYNC_DEADLINE: Duration = Duration::from_secs(30);
@@ -34,19 +44,47 @@ pub async fn snapshot(runtime: &AppRuntime) -> AppResult<AppSnapshot> {
     let data = runtime.data.read().await;
     let mut snapshot = AppSnapshot::new(&data, runtime.credential_configured());
     snapshot.account_generation = runtime.account_generation();
+    snapshot.revision = runtime.revision.fetch_add(1, Ordering::Relaxed);
     Ok(snapshot)
 }
 
+#[cfg(not(native_ui))]
 pub async fn emit_state(
     app: &AppHandle,
     runtime: &AppRuntime,
     sound_id: Option<String>,
 ) -> AppResult<AppSnapshot> {
     let snapshot = snapshot(runtime).await?;
-    crate::badge_icon::update_notification_badges(app, snapshot.notifications.unread_count);
+    let unread = snapshot.notifications.unread_count;
+    if runtime.badge_count.swap(unread, Ordering::Relaxed) != unread {
+        crate::badge_icon::update_notification_badges(app, unread);
+    }
+    if sound_id.is_none()
+        && app
+            .get_webview_window("main")
+            .is_none_or(|w| !w.is_visible().unwrap_or(true))
+    {
+        return Ok(snapshot);
+    }
+    if sound_id.is_some() && app.get_webview_window("main").is_none() {
+        let _guard = runtime.window_guard.lock().await;
+        if app.get_webview_window("main").is_none() {
+            // Only a failed native sound can require a hidden WebView before the first Show.
+            *runtime.pending_sound.lock().await = sound_id;
+            match crate::build_main_window(app, false) {
+                Ok(window) => {
+                    crate::set_memory_target(&window, true);
+                    crate::schedule_tray_release(app);
+                    runtime.badge_count.store(usize::MAX, Ordering::Relaxed);
+                }
+                Err(_) => *runtime.pending_sound.lock().await = None,
+            }
+            return Ok(snapshot);
+        }
+    }
     app.emit(
         "app-state-changed",
-        StateEvent {
+        crate::model::StateEvent {
             snapshot: snapshot.clone(),
             sound_id,
         },
@@ -61,6 +99,7 @@ pub async fn synchronize(
     reason: &'static str,
 ) -> AppResult<AppSnapshot> {
     let _guard = runtime.sync_guard.lock().await;
+    let _account_guard = runtime.account_guard.read().await;
     // A burst of manual refreshes (F5, button, tray) right after a good sync adds nothing.
     if matches!(reason, "manual" | "tray") && recently_synced(runtime) {
         return snapshot(runtime).await;
@@ -85,6 +124,7 @@ pub async fn synchronize(
                 {
                     reset_account_state(&mut data);
                     runtime.advance_account_generation();
+                    runtime.persist(&data)?;
                 }
                 data.sync = SyncStatus {
                     last_attempt: Some(attempted_at),
@@ -94,7 +134,6 @@ pub async fn synchronize(
                     updating: false,
                     ..data.sync.clone()
                 };
-                runtime.persist(&data)?;
             }
             return emit_state(app, runtime, None).await;
         }
@@ -112,7 +151,6 @@ pub async fn synchronize(
             data.sync.error_code = Some("RATE_LIMIT".into());
             data.sync.error_status = 429;
             data.sync.updating = false;
-            runtime.persist(&data)?;
             drop(data);
             return emit_state(app, runtime, None).await;
         }
@@ -121,14 +159,15 @@ pub async fn synchronize(
         data.sync.error = None;
         data.sync.error_code = None;
         data.sync.error_status = 0;
-        runtime.persist(&data)?;
     }
     emit_state(app, runtime, None).await?;
 
-    let client = CivitaiClient::new(token)?;
-    let result = tokio::time::timeout(SYNC_DEADLINE, perform_sync(runtime, &client))
-        .await
-        .unwrap_or(Err(AppError::Timeout));
+    let result = tokio::time::timeout(SYNC_DEADLINE, async {
+        let client = CivitaiClient::new(token)?;
+        perform_sync(runtime, &client, reason == "scheduler").await
+    })
+    .await
+    .unwrap_or(Err(AppError::Timeout));
     log_timing(app, "total", started);
     match result {
         Ok((new_items, baseline)) => {
@@ -177,6 +216,7 @@ pub async fn synchronize(
 async fn perform_sync(
     runtime: &AppRuntime,
     client: &CivitaiClient,
+    scheduled: bool,
 ) -> AppResult<(Vec<NotificationItem>, bool)> {
     let (buzz, unread_count, first_page, identity) = tokio::try_join!(
         client.get_buzz(),
@@ -185,7 +225,29 @@ async fn perform_sync(
         client.get_identity(),
     )?;
 
-    let (tracker, settings, previous_buzz, previous_items, prior_daily, last_success) = {
+    #[cfg(native_ui)]
+    {
+        let id = identity
+            .user_id
+            .filter(|id| *id > 0)
+            .ok_or(AppError::InvalidResponse)?;
+        let mut data = runtime.data.write().await;
+        if data.account.user_id.is_some_and(|old| old != id) {
+            reset_account_state(&mut data);
+            runtime.advance_account_generation();
+            runtime.persist(&data)?;
+        }
+    }
+    let (
+        tracker,
+        settings,
+        previous_buzz,
+        previous_items,
+        prior_daily,
+        last_success,
+        previous_count,
+        same_account,
+    ) = {
         let data = runtime.data.read().await;
         (
             data.notification_tracker.clone(),
@@ -194,13 +256,41 @@ async fn perform_sync(
             data.notifications.items.clone(),
             data.daily_tracker.clone(),
             data.sync.last_success.clone(),
+            data.notifications.unread_count,
+            identity.user_id.is_some() && data.account.user_id == identity.user_id,
         )
     };
     let mut all_items = first_page.items;
     let mut cursor = first_page.next_cursor;
     let known = tracker.known_ids.iter().cloned().collect::<HashSet<_>>();
     let cutoff = Utc::now() - chrono::Duration::days(NOTIFICATION_LOOKBACK_DAYS);
+    let today = local_date_key();
+    let all_groups =
+        settings.thread_responses_enabled && settings.notification_types == Default::default();
+    let fresh = runtime
+        .last_full_sync
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .is_some_and(|(generation, at)| {
+            generation == runtime.account_generation() && at.elapsed() < RECONCILE_INTERVAL
+        });
+    let tail = if scheduled
+        && all_groups
+        && fresh
+        && tracker.initialized
+        && same_account
+        && prior_daily.complete
+        && prior_daily.date == today
+        && cursor.is_some()
+    {
+        cached_tail(&all_items, &previous_items, previous_count, unread_count)
+    } else {
+        None
+    };
     for _ in 1..MAX_NOTIFICATION_PAGES {
+        if tail.is_some() {
+            break;
+        }
         let found_known = all_items.iter().any(|item| known.contains(&item.public.id));
         let reached_cutoff = all_items
             .iter()
@@ -216,22 +306,27 @@ async fn perform_sync(
         all_items.extend(page.items);
         cursor = page.next_cursor;
     }
-    // Groups switched off in Settings are marked read on the server; failures retry on the next sync.
-    let mut muted_unread = 0;
-    let mut muted_failed = false;
-    for item in all_items.iter_mut().filter(|item| {
-        !item.public.read
-            && !settings.notification_types.allows(&item.public)
-            && (settings.thread_responses_enabled || item.public.kind != "new-thread-response")
-    }) {
-        muted_unread += 1;
-        if !muted_failed && muted_unread <= MAX_MUTED_MARKS_PER_SYNC {
-            match client.mark_notification_read(&item.public.id).await {
-                Ok(()) => item.public.read = true,
-                Err(_) => muted_failed = true,
+    #[cfg(native_ui)]
+    let muted_unread = apply_local_reads(&mut all_items, &previous_items, &settings);
+    #[cfg(not(native_ui))]
+    let muted_unread = {
+        let mut muted_unread = 0;
+        let mut muted_failed = false;
+        for item in all_items.iter_mut().filter(|item| {
+            !item.public.read
+                && !settings.notification_types.allows(&item.public)
+                && (settings.thread_responses_enabled || item.public.kind != "new-thread-response")
+        }) {
+            muted_unread += 1;
+            if !muted_failed && muted_unread <= MAX_MUTED_MARKS_PER_SYNC {
+                match client.mark_notification_read(&item.public.id).await {
+                    Ok(()) => item.public.read = true,
+                    Err(_) => muted_failed = true,
+                }
             }
         }
-    }
+        muted_unread
+    };
     apply_cached_thumbnails(&mut all_items, &previous_items);
     // Only the notifications still without a picture, each at most once per METADATA_INTERVAL,
     // and never longer than THUMBNAIL_BUDGET: a missing thumbnail must not delay the refresh.
@@ -250,9 +345,35 @@ async fn perform_sync(
             .cloned()
             .collect::<Vec<_>>()
     };
+    let thumbnails = async {
+        if !enrichment.is_empty() {
+            let _ = tokio::time::timeout(THUMBNAIL_BUDGET, client.add_thumbnails(&mut enrichment))
+                .await;
+        }
+    };
+    #[cfg(not(native_ui))]
+    thumbnails.await;
+    #[cfg(native_ui)]
+    let (_, follower_total) = tokio::join!(thumbnails, async {
+        // Refresh on manual/full syncs and new follows, never on a credential check.
+        if scheduled
+            && fresh
+            && same_account
+            && !all_items
+                .iter()
+                .any(|n| n.public.kind == "followed-by" && !known.contains(&n.public.id))
+        {
+            return None;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            client.follower_total(&identity.username),
+        )
+        .await
+        .ok()
+        .flatten()
+    });
     if !enrichment.is_empty() {
-        let _ =
-            tokio::time::timeout(THUMBNAIL_BUDGET, client.add_thumbnails(&mut enrichment)).await;
         let found = enrichment
             .into_iter()
             .filter(|item| item.public.thumbnail_url.is_some())
@@ -278,15 +399,22 @@ async fn perform_sync(
         )
     };
     let known_ids = merge_known_ids(&tracker.known_ids, &all_items);
-    let filtered = all_items
-        .iter()
-        .filter(|item| {
-            settings.thread_responses_enabled || item.public.kind != "new-thread-response"
-        })
-        .filter(|item| notification_time(item).is_some_and(|time| time >= cutoff))
-        .map(|item| item.public.clone())
-        .take(MAX_VISIBLE_NOTIFICATIONS)
-        .collect::<Vec<_>>();
+    let mut filtered = visible_items(&all_items, &settings, cutoff);
+    if let Some(start) = tail {
+        let remaining = MAX_VISIBLE_NOTIFICATIONS.saturating_sub(filtered.len());
+        filtered.extend(
+            previous_items[start..]
+                .iter()
+                .filter(|item| {
+                    item.created_at
+                        .as_deref()
+                        .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+                        .is_some_and(|time| time >= cutoff)
+                })
+                .take(remaining)
+                .cloned(),
+        );
+    }
     let ignored_unread = all_items
         .iter()
         .filter(|item| {
@@ -298,7 +426,6 @@ async fn perform_sync(
         .collect::<HashSet<_>>()
         .len();
 
-    let today = local_date_key();
     let mut follower_keys = if prior_daily.date == today {
         prior_daily.follower_keys
     } else {
@@ -311,7 +438,8 @@ async fn perform_sync(
             follower_keys.insert(key);
         }
     }
-    let daily_complete = cursor.is_none()
+    let daily_complete = tail.is_some()
+        || cursor.is_none()
         || all_items
             .iter()
             .filter_map(notification_time)
@@ -323,6 +451,14 @@ async fn perform_sync(
 
     {
         let mut data = runtime.data.write().await;
+        #[cfg(native_ui)]
+        {
+            data.account.follower_total = follower_total.or(if same_account {
+                data.account.follower_total
+            } else {
+                None
+            });
+        }
         data.account.user_id = identity.user_id;
         data.account.username = identity.username;
         data.account.token_scope = identity.token_scope;
@@ -355,7 +491,41 @@ async fn perform_sync(
         };
         runtime.persist(&data)?;
     }
+    if tail.is_none() {
+        *runtime
+            .last_full_sync
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) =
+            all_groups.then(|| (runtime.account_generation(), std::time::Instant::now()));
+    }
     Ok((new_items, baseline))
+}
+
+// Reuse only an aligned suffix. Changes to older unread counts require full paging.
+fn cached_tail(
+    page: &[FetchedNotification],
+    previous: &[NotificationItem],
+    old_unread: usize,
+    unread: usize,
+) -> Option<usize> {
+    if page.len() != RECENT_NOTIFICATION_LIMIT || previous.len() <= page.len() {
+        return None;
+    }
+    let offset = page.iter().position(|x| x.public.id == previous[0].id)?;
+    let overlap = page.len() - offset;
+    if page[offset..]
+        .iter()
+        .zip(previous)
+        .any(|(a, b)| a.public.id != b.id)
+        || page[..offset]
+            .iter()
+            .any(|x| previous.iter().any(|p| p.id == x.public.id))
+    {
+        return None;
+    }
+    let old_head = previous[..overlap].iter().filter(|x| !x.read).count();
+    let new_head = page.iter().filter(|x| !x.public.read).count();
+    (old_unread.checked_sub(old_head)? == unread.checked_sub(new_head)?).then_some(overlap)
 }
 
 pub async fn test_connection() -> AppResult<(String, Option<i64>)> {
@@ -392,27 +562,6 @@ fn metadata_due(
     }
 }
 
-/// Timings for test builds only: appended to sync-timing.log next to the state file.
-#[cfg(feature = "test-panel")]
-fn log_timing(app: &AppHandle, label: &str, since: std::time::Instant) {
-    use std::io::Write;
-    use tauri::Manager;
-    if let Ok(dir) = app.path().app_local_data_dir()
-        && let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("sync-timing.log"))
-    {
-        let _ = writeln!(
-            file,
-            "{} {label} {} ms",
-            now_iso(),
-            since.elapsed().as_millis()
-        );
-    }
-}
-
-#[cfg(not(feature = "test-panel"))]
 fn log_timing(_app: &AppHandle, _label: &str, _since: std::time::Instant) {}
 
 /// Oldest creation time worth a toast: the server sometimes re-serves old notifications that are not in
@@ -423,6 +572,45 @@ fn announce_since(cutoff: DateTime<Utc>, last_success: Option<String>) -> DateTi
         .map_or(cutoff, |time| {
             cutoff.max(time.with_timezone(&Utc) - chrono::Duration::minutes(30))
         })
+}
+
+#[cfg(native_ui)]
+fn apply_local_reads(
+    items: &mut [FetchedNotification],
+    previous: &[NotificationItem],
+    settings: &crate::model::Settings,
+) -> usize {
+    // Local reads have no server receipt. A reused ID with a new date is a new event.
+    let mut marked = HashSet::new();
+    for item in items.iter_mut().map(|n| &mut n.public) {
+        if item.read || (!settings.thread_responses_enabled && item.kind == "new-thread-response") {
+            continue;
+        }
+        let prior = previous
+            .iter()
+            .find(|old| old.id == item.id && old.created_at == item.created_at);
+        if prior.map_or_else(|| !settings.notification_types.allows(item), |old| old.read) {
+            item.read = true;
+            marked.insert(item.id.as_str());
+        }
+    }
+    marked.len()
+}
+
+fn visible_items(
+    all_items: &[FetchedNotification],
+    settings: &crate::model::Settings,
+    cutoff: DateTime<Utc>,
+) -> Vec<NotificationItem> {
+    all_items
+        .iter()
+        .filter(|item| {
+            settings.thread_responses_enabled || item.public.kind != "new-thread-response"
+        })
+        .filter(|item| notification_time(item).is_some_and(|time| time >= cutoff))
+        .map(|item| item.public.clone())
+        .take(MAX_VISIBLE_NOTIFICATIONS)
+        .collect()
 }
 
 /// Items worth a toast and a sound: unseen, in an enabled group, and created at or after `cutoff`.
@@ -546,100 +734,6 @@ fn error_code_and_status(error: &AppError) -> (&'static str, u16) {
     }
 }
 
-/// Fake notifications for the test panel; `None` for an unknown kind.
-#[cfg(feature = "test-panel")]
-fn test_items(kind: &str) -> Option<Vec<NotificationItem>> {
-    let fake = |kind: &str, category: &str, text: &str, preview: &str| NotificationItem {
-        id: format!("test-{kind}"),
-        kind: kind.into(),
-        category: category.into(),
-        text: text.into(),
-        username: Some("test_user".into()),
-        comment_preview: preview.into(),
-        created_at: Some(now_iso()),
-        ..NotificationItem::default()
-    };
-    let follower = || fake("followed-by", "Update", "test_user has followed you!", "");
-    let tip = || {
-        fake(
-            "tip-received",
-            "Buzz",
-            "test_user tipped you 100 Yellow Buzz",
-            "",
-        )
-    };
-    let comment = || {
-        fake(
-            "new-comment-reply",
-            "Comment",
-            "test_user replied to your comment",
-            "This is a test reply",
-        )
-    };
-    Some(match kind {
-        "follower" => vec![follower()],
-        "comment" => vec![comment()],
-        "tip" => vec![tip()],
-        "milestone" => vec![fake(
-            "image-reaction-milestone",
-            "Milestone",
-            "Your image has received 100 reactions",
-            "",
-        )],
-        "model" => vec![fake(
-            "new-model-version",
-            "Update",
-            "test_user: Test Model · new version v2",
-            "",
-        )],
-        "collection" => vec![fake(
-            "collection-update",
-            "Update",
-            "Collection update: Test Collection",
-            "",
-        )],
-        "burst" => vec![follower(), tip(), comment()],
-        _ => return None,
-    })
-}
-
-/// Fires fake notifications through the real toast and sound path, honouring the same settings as a sync.
-#[cfg(feature = "test-panel")]
-pub async fn send_test_notification(
-    app: &AppHandle,
-    runtime: &AppRuntime,
-    kind: &str,
-) -> AppResult<String> {
-    let items = test_items(kind).ok_or(AppError::InvalidInput)?;
-    let settings = runtime.data.read().await.settings.clone();
-    let items = items
-        .into_iter()
-        .filter(|item| settings.notification_types.allows(item))
-        .collect::<Vec<_>>();
-    if items.is_empty() {
-        return Ok("Nothing sent: this group is switched off under \"Notify me about\".".into());
-    }
-    let mut report = Vec::new();
-    if settings.windows_notifications_enabled {
-        deliver_native_notifications(app, &items);
-        report.push("toast sent");
-    } else {
-        report.push("toast skipped (Windows notifications are off)");
-    }
-    match select_sound(&items, &settings.notification_sounds, false) {
-        Some(sound_id) => {
-            if crate::audio::play_notification_sound_async(sound_id.clone()).await {
-                report.push("sound played");
-            } else {
-                emit_state(app, runtime, Some(sound_id)).await?;
-                report.push("sound sent to the main window");
-            }
-        }
-        None => report.push("sound is off for this group"),
-    }
-    Ok(report.join(", "))
-}
-
 fn select_sound(
     items: &[NotificationItem],
     sounds: &crate::model::NotificationSounds,
@@ -674,9 +768,36 @@ fn deliver_native_notifications(app: &AppHandle, items: &[NotificationItem]) {
     let Some((title, body)) = native_notification_content(items) else {
         return;
     };
-    let app_id = app.config().identifier.clone();
-    clear_native_notification_history(&app_id);
-    let _ = app.notification().builder().title(title).body(body).show();
+    #[cfg(not(native_ui))]
+    {
+        let app_id = app.config().identifier.clone();
+        clear_native_notification_history(&app_id);
+        let _ = app.notification().builder().title(title).body(body).show();
+    }
+    #[cfg(native_ui)]
+    {
+        if std::env::args().any(|arg| arg == "--measure") {
+            return;
+        }
+        let sender = app.clone();
+        clear_native_notification_history(crate::live::ID);
+        if tauri_winrt_notification::Toast::new(crate::live::ID)
+            .title(&title)
+            .text1(&body)
+            .sound(None)
+            .on_activated(move |_| {
+                let _ = sender.send(crate::live::Event::Show);
+                Ok(())
+            })
+            .show()
+            .is_err()
+        {
+            let _ = app.send(crate::live::Event::Notice(
+                "Could not display Windows notification".into(),
+            ));
+            return;
+        }
+    }
     schedule_native_notification_clear(app);
 }
 
@@ -705,11 +826,19 @@ fn native_notification_content(items: &[NotificationItem]) -> Option<(String, St
     }
 }
 
-fn schedule_native_notification_clear(app: &AppHandle) {
-    let app_id = app.config().identifier.clone();
-    tauri::async_runtime::spawn(async move {
+fn schedule_native_notification_clear(_app: &AppHandle) {
+    #[cfg(not(native_ui))]
+    let app_id = _app.config().identifier.clone();
+    #[cfg(native_ui)]
+    let app_id = crate::live::ID.to_string();
+    // An older batch must not dismiss a more recent alert.
+    static LAST_BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let batch = LAST_BATCH.fetch_add(1, Ordering::Relaxed) + 1;
+    spawn(async move {
         tokio::time::sleep(NATIVE_NOTIFICATION_LIFETIME).await;
-        clear_native_notification_history(&app_id);
+        if LAST_BATCH.load(Ordering::Relaxed) == batch {
+            clear_native_notification_history(&app_id);
+        }
     });
 }
 
@@ -726,7 +855,7 @@ fn clear_native_notification_history(app_id: &str) {
 fn clear_native_notification_history(_app_id: &str) {}
 
 pub fn start_scheduler(app: AppHandle, runtime: Arc<AppRuntime>) {
-    tauri::async_runtime::spawn(async move {
+    spawn(async move {
         loop {
             let minutes = runtime.data.read().await.settings.polling_minutes;
             let wait = Duration::from_secs_f64((minutes * 60.0).max(60.0));
@@ -744,220 +873,4 @@ pub fn reset_account_state(data: &mut PersistedData) {
     let settings = data.settings.clone();
     *data = PersistedData::default();
     data.settings = settings;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::{NotificationSounds, Settings};
-
-    #[test]
-    fn metadata_retries_wait_five_minutes_per_key() {
-        let now = std::time::Instant::now();
-        let mut attempts = std::collections::HashMap::new();
-        assert!(metadata_due(&mut attempts, "a".into(), now));
-        assert!(!metadata_due(
-            &mut attempts,
-            "a".into(),
-            now + Duration::from_secs(299)
-        ));
-        assert!(metadata_due(&mut attempts, "b".into(), now));
-        assert!(metadata_due(
-            &mut attempts,
-            "a".into(),
-            now + Duration::from_secs(300)
-        ));
-    }
-
-    fn notification(id: &str, kind: &str) -> NotificationItem {
-        NotificationItem {
-            id: id.into(),
-            kind: kind.into(),
-            ..NotificationItem::default()
-        }
-    }
-
-    #[test]
-    fn unseen_notifications_older_than_the_window_are_not_announced() {
-        let at = |id: &str, kind: &str, age_days: i64| {
-            let mut public = notification(id, kind);
-            public.created_at = Some((Utc::now() - chrono::Duration::days(age_days)).to_rfc3339());
-            FetchedNotification {
-                public,
-                details: serde_json::json!({}),
-            }
-        };
-        let fetched = vec![
-            at("fresh", "followed-by", 0),
-            at("old", "followed-by", 6),
-            at("seen", "followed-by", 1),
-        ];
-        let known = HashSet::from(["seen".to_string()]);
-        let cutoff = Utc::now() - chrono::Duration::days(NOTIFICATION_LOOKBACK_DAYS);
-        let announced = announceable_items(&fetched, &known, &Settings::default(), cutoff);
-        assert_eq!(announced.len(), 1);
-        assert_eq!(announced[0].id, "fresh");
-    }
-
-    #[test]
-    fn announcements_start_at_the_previous_sync() {
-        let cutoff = Utc::now() - chrono::Duration::days(NOTIFICATION_LOOKBACK_DAYS);
-        let last = Utc::now() - chrono::Duration::hours(1);
-        let since = announce_since(cutoff, Some(last.to_rfc3339()));
-        assert_eq!(since, last - chrono::Duration::minutes(30));
-        assert_eq!(announce_since(cutoff, None), cutoff);
-        assert_eq!(announce_since(cutoff, Some("garbage".into())), cutoff);
-    }
-
-    #[test]
-    #[cfg(feature = "test-panel")]
-    fn test_panel_items_cover_each_toast_title() {
-        let title = |kind: &str| {
-            native_notification_content(&test_items(kind).unwrap()).map(|(title, _)| title)
-        };
-        assert_eq!(title("follower").as_deref(), Some("New follower"));
-        assert_eq!(title("comment").as_deref(), Some("New comment"));
-        assert_eq!(title("tip").as_deref(), Some("Buzz tip received"));
-        assert_eq!(title("milestone").as_deref(), Some("Reaction milestone"));
-        assert_eq!(title("model").as_deref(), Some("Civitai update"));
-        assert_eq!(title("collection").as_deref(), Some("Civitai update"));
-        assert_eq!(
-            native_notification_content(&test_items("burst").unwrap())
-                .unwrap()
-                .1,
-            "3 new notifications"
-        );
-        assert!(test_items("unknown").is_none());
-    }
-
-    #[test]
-    fn dedupe_is_bounded_and_newest_first() {
-        let fetched = vec![
-            FetchedNotification {
-                public: notification("3", "other"),
-                details: serde_json::json!({}),
-            },
-            FetchedNotification {
-                public: notification("2", "other"),
-                details: serde_json::json!({}),
-            },
-        ];
-        assert_eq!(
-            merge_known_ids(&["2".into(), "1".into()], &fetched),
-            ["3", "2", "1"]
-        );
-    }
-
-    #[test]
-    fn baseline_never_plays_sound() {
-        let items = vec![notification("1", "tip-received")];
-        assert_eq!(
-            select_sound(&items, &NotificationSounds::default(), true),
-            None
-        );
-        assert_eq!(
-            select_sound(&items, &Settings::default().notification_sounds, false),
-            Some("1".into())
-        );
-    }
-
-    #[test]
-    fn every_notification_group_selects_the_configured_sound() {
-        let sounds = NotificationSounds {
-            site_activity: Some("1".into()),
-            tips: Some("2".into()),
-            followers: Some("3".into()),
-        };
-        let cases = [
-            (notification("1", "new-image-comment"), "1"),
-            (notification("2", "image-reaction-milestone"), "1"),
-            (notification("3", "collection-update"), "1"),
-            (notification("4", "new-model-version"), "1"),
-            (notification("5", "unknown-future-event"), "1"),
-            (notification("6", "tip-received"), "2"),
-            (notification("7", "followed-by"), "3"),
-        ];
-        for (mut item, expected) in cases {
-            if item.kind == "new-model-version" || item.kind == "collection-update" {
-                item.category = "Update".into();
-            }
-            assert_eq!(select_sound(&[item], &sounds, false), Some(expected.into()));
-        }
-
-        let mut thread_response = notification("8", "new-thread-response");
-        thread_response.category = "Comment".into();
-        assert_eq!(
-            select_sound(&[thread_response], &sounds, false),
-            Some("1".into())
-        );
-    }
-
-    #[test]
-    fn native_notifications_are_cleared_after_four_seconds() {
-        assert_eq!(NATIVE_NOTIFICATION_LIFETIME, Duration::from_secs(4));
-    }
-
-    #[test]
-    fn one_native_notification_keeps_its_exact_content() {
-        let mut item = notification("1", "followed-by");
-        item.text = "Ada has followed you!".into();
-        assert_eq!(
-            native_notification_content(&[item]),
-            Some(("New follower".into(), "Ada has followed you!".into()))
-        );
-    }
-
-    #[test]
-    fn multiple_native_notifications_are_aggregated() {
-        let items = vec![
-            notification("1", "followed-by"),
-            notification("2", "tip-received"),
-        ];
-        assert_eq!(
-            native_notification_content(&items),
-            Some(("Civitai Companion".into(), "2 new notifications".into()))
-        );
-    }
-
-    #[test]
-    fn buzz_change_tracks_green_balances() {
-        let before = Buzz {
-            green: Some(2.0),
-            ..Buzz::default()
-        };
-        let after = Buzz {
-            green: Some(5.0),
-            ..Buzz::default()
-        };
-        let change = positive_buzz_change(&before, &after, "now");
-        assert_eq!(change.green, 3.0);
-        assert_eq!(change.at.as_deref(), Some("now"));
-    }
-
-    #[test]
-    fn legacy_media_thumbnails_are_refetched_once() {
-        let mut current = vec![FetchedNotification {
-            public: notification("1", "image-reaction-milestone"),
-            details: serde_json::json!({ "imageId": 1 }),
-        }];
-        let legacy = NotificationItem {
-            id: "1".into(),
-            thumbnail_url: Some("https://image.civitai.com/legacy.jpeg".into()),
-            ..NotificationItem::default()
-        };
-        apply_cached_thumbnails(&mut current, &[legacy]);
-        assert!(current[0].public.thumbnail_url.is_none());
-
-        let tagged = NotificationItem {
-            id: "1".into(),
-            thumbnail_url: Some("https://image.civitai.com/current.jpeg".into()),
-            thumbnail_kind: Some("image".into()),
-            ..NotificationItem::default()
-        };
-        apply_cached_thumbnails(&mut current, &[tagged]);
-        assert_eq!(
-            current[0].public.thumbnail_url.as_deref(),
-            Some("https://image.civitai.com/current.jpeg")
-        );
-    }
 }

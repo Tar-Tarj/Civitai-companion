@@ -1,101 +1,74 @@
-# Civitai Companion
+# Civitai Companion 2.0
 
-Lightweight Windows 10/11 x64 desktop companion for Civitai, built with Tauri 2, Rust and vanilla TypeScript.
+A small Windows tray app for Civitai notifications, followers and Buzz. Check activity, open a comment in your browser or review transactions without keeping a Civitai tab open.
 
-## What it does
+**Windows 10/11 x64** · **Rust + Slint** · **No WebView2 required**
 
-Civitai Companion keeps the parts of your Civitai account you check most often in a small desktop window, without requiring an open browser tab.
+[Download 2.0.0](https://github.com/Tar-Tarj/Civitai-companion/releases/tag/v2.0.0) · [All releases](https://github.com/Tar-Tarj/Civitai-companion/releases) · [Build from source](native/README.md)
 
-- Shows your account avatar, username, blue/yellow/green Buzz balances and new followers found today.
-- Synchronizes Civitai notifications on a configurable interval or immediately through **Sync now**.
-- Groups notifications into dedicated filters for comments and thread replies, followers, reactions, Buzz tips, model updates, collection/submission/bounty updates and miscellaneous events.
-- Displays safe thumbnail previews for related images and videos when the Civitai API provides the required media data.
-- Opens profiles, notifications, images, videos and other Civitai destinations on `civitai.red` in your default browser.
-- Sends short-lived Windows notifications for new activity. Multiple simultaneous events are combined into a single notification count instead of producing misleading individual toasts.
-- Supports configurable event sounds, sound previews, unread counters and mark-as-read actions.
-- Provides an on-demand Buzz transaction ledger for blue, yellow and green Buzz, including received/spent entries and linked image previews where available.
-- Runs from the Windows system tray: closing the window can keep synchronization active, while the tray menu offers **Show**, **Sync now** and **Quit**.
-- Adds a **THANKS** button to Buzz tips received on images: one click posts a comment on the image that mentions the donor (`@username`) followed by your own message, at most once per user and image. Requires the optional *SocialWrite* permission.
-- Optionally starts with Windows; autostart is disabled by default.
-- Includes account connection testing, a permission inspector, preference backup/import, cache reset and complete local-account-data removal.
+| Portable EXE | Setup EXE | MSI |
+| --- | --- | --- |
+| [Run without installing](https://github.com/Tar-Tarj/Civitai-companion/releases/download/v2.0.0/Civitai-Companion-2.0.0-x64-Portable.exe) | [Install with the setup wizard](https://github.com/Tar-Tarj/Civitai-companion/releases/download/v2.0.0/Civitai-Companion-2.0.0-x64-Setup.exe) | [Use Windows Installer](https://github.com/Tar-Tarj/Civitai-companion/releases/download/v2.0.0/Civitai-Companion-2.0.0-x64.msi) |
 
-All polling, authenticated API access, notification decisions and persistent state are owned by the Rust backend. The interface never receives the API key.
+Choose one package. All three contain the same app. The builds are unsigned, so Windows SmartScreen may display a warning. Check the download with `Get-FileHash` in PowerShell and compare it with [SHA256SUMS.txt](https://github.com/Tar-Tarj/Civitai-companion/releases/download/v2.0.0/SHA256SUMS.txt).
 
-## Getting started
+## A native interface with lower memory use
 
-1. Download either the installer or portable executable from [GitHub Releases](https://github.com/Tar-Tarj/Civitai-companion/releases).
-2. Open **Settings → Account & Security**.
-3. Create an API key at <https://civitai.red/user/account/security> (see [API key permissions](#api-key-permissions)), select **Configure API key** and paste it.
-4. Run the connection test, then use **Sync now** or wait for the configured polling interval.
+Version 2.0 replaces the Tauri/WebView2 interface with Slint's software renderer. Rust handles the UI, sync, audio and media in one process. Tauri's CLI is used only to package the Windows installers.
 
-## API key permissions
+In a short offline comparison, **2.0 used about 95% less resident memory** with the window open.
 
-Create the key at <https://civitai.red/user/account/security> and enable only the permissions below. **Settings → Account & Security** shows which of them your key currently has.
+| Interface | Processes | Median private working set |
+| --- | ---: | ---: |
+| 1.x WebView2, default settings | 7 | 124.43 MiB |
+| 2.0.0 Slint | 1 | 6.11 MiB |
 
-| Permission | Needed for |
-|---|---|
-| UserRead | Account identity, avatar and username |
-| BuzzRead | Buzz balances and the transaction ledger |
-| NotificationsRead | Notification history and unread count |
-| NotificationsWrite | Marking notifications as read |
-| MediaRead | Thumbnails for notifications |
-| **SocialWrite** (optional) | The **THANKS** button, which posts a comment on your behalf |
+Both runs used 300 simulated notifications on the same Windows PC. We summed the private working sets of the app and its children between 5 and 20 seconds after launch. The 1.x figure comes from a development build with 13 samples. The 2.0.0 figure comes from 12 samples in `--demo` mode. These were separate runs with different sample feeds.
 
-Without *SocialWrite* everything else works and the THANKS button is shown disabled. If you add it later, generate a new key with the extra permission and replace the old one in the app. The thank-you text is set in **Settings → Notifications & Sounds**. Civitai limits comments to roughly 10 per hour, and the app never posts anything without a click on THANKS.
+**With a live account**, an earlier 2.0 development build loaded 107 notifications, including 94 with media. Median usage was 12.53 MiB while scrolling and 12.84 MiB while browsing Buzz. The highest sample was 13.59 MiB over roughly three minutes. Memory use varies with display scaling, window size, media and activity.
 
-## Downloads
+## What's new
 
-Version 1.0.26 is provided in two forms:
+| Standard rows | Larger rows |
+| :---: | :---: |
+| <img src="docs/feed.png" width="350" alt="Demo feed at 100 percent with follower count, Buzz balances and notification filters"> | <img src="docs/zoom.png" width="350" alt="The same feed at 125 percent with larger icons, text and previews and an unchanged header"> |
 
-- NSIS setup executable for normal installation;
-- portable executable for users who do not want to install the application.
+- **Readable lists.** Choose 100% or 125% in **Settings → Behavior**. Only the icons, text and previews in notifications and Buzz transactions scale up. The app remembers your choice.
+- **Quieter notifications.** Muted categories stay in the feed. New items in those categories appear read locally, without a sound, toast or unread badge. Muting does not change their status on Civitai.
+- **Faster navigation.** Click a linked notification to open it in your default browser. Use **Mark all as read** for immediate action. Click or double-click the tray icon to restore the window.
+- **Account and Buzz.** See total followers under your name and today's count beside it. Hover over Buzz for exact balances. Click to browse blue, yellow and green transactions for the current and previous month. Each tab remembers its scroll position.
+- **Media and alerts.** Image previews and video stills load on demand. The cache shrinks after 45 seconds in the tray. Windows alerts group simultaneous events into one toast. Choose sounds by category.
+- **THANKS.** Review and confirm a public thank-you comment on an image tip. Customize the text in **Settings → Notifications & Sounds**.
 
-Public builds are currently unsigned, so Windows SmartScreen may display a warning. Verify the SHA-256 values supplied with the release assets before running a download.
+## Connect your account
 
-## Local development
+1. Open **Settings → Account & Security**. If you're upgrading, read the migration note below first.
+2. Create a key in [Civitai account security](https://civitai.red/user/account/security). Select only the permissions you need.
+3. Paste the key, choose **Save key** and check the permissions shown. Click your avatar or press **F5** to refresh.
 
-Prerequisites:
+| Permission | What it enables |
+| --- | --- |
+| `UserRead` | Account identity and profile |
+| `NotificationsRead` | Notification history and unread counts |
+| `NotificationsWrite` | Marking items as read, including after opening a linked notification |
+| `BuzzRead` | Balances and transaction history |
+| `MediaRead` | Notification thumbnails |
+| `SocialWrite` | Optional public THANKS comments |
 
-- Rust stable with the `x86_64-pc-windows-msvc` target
-- Microsoft Visual C++ Build Tools
-- Node.js and npm
-- Microsoft Edge WebView2 Runtime
+### Moving from 1.x or a native preview
 
-Install and verify:
+Quit the previous client from the tray and disable its Windows startup option before switching. Running two clients can duplicate alerts. Version 2.0 installs separately from 1.x. To carry over preferences, export them in 1.x and import them under **Settings → Privacy & Data** in 2.0.
 
-```powershell
-npm ci
-npm run check
-npm test
-cargo test --manifest-path src-tauri/Cargo.toml
-npm run desktop:build
-```
+The app uses Windows Credential Manager. If a 1.x key is available, 2.0 can use it until you save a separate key. Removing the 2.0 key restores access through the 1.x key if present. Native preview users keep their existing data directory and credential. Even in portable mode, local settings and cached data live under `%LOCALAPPDATA%\com.civitaicompanion.nativepreview`. Window size and zoom are device preferences and stay out of preference exports.
 
-The release build creates Windows bundles under `src-tauri/target/release/bundle/`.
+## Shortcuts
 
-## Runtime model
+| Input | Action |
+| --- | --- |
+| **Ctrl + Numpad +** / **Ctrl + Numpad −** | Select 125% / 100% list zoom |
+| **Esc**, **Browser Back**, mouse Back or wheel tilt left | Return to the main feed |
+| **F5** | Sync now |
+| **Page Up**, **Page Down**, **Home**, **End** | Navigate the list |
+| Right-click the tray icon | Show, sync or quit |
 
-- Rust owns all Civitai network access, synchronization, notification rules and persisted state.
-- The WebView receives a sanitized `AppSnapshot`; credentials never cross back into the frontend.
-- Civitai avatars and thumbnails are fetched by a credential-free Rust image path, restricted to the exact Civitai image/CDN hosts, validated, size-limited and delivered to the WebView as local Blob URLs.
-- The account summary shows only positive blue, yellow and green Buzz balances, compacting all three into the existing card size.
-- Clicking the Buzz balance card opens an on-demand, color-filtered transaction ledger for the previous and current month. Image-linked rows receive a safe local preview lookup and open only on `civitai.red`.
-- Every user-facing Civitai destination is validated and canonicalized to `https://civitai.red` before opening the default browser.
-- The default window is 430 pixels wide; both width and height remain user-resizable.
-- Windows notification toasts are cleared from this app's notification history after four seconds.
-- Closing the main window hides it. Use the tray menu to show, synchronize or quit.
-- Start with Windows is opt-in and disabled by default.
-
-## Persistence
-
-The Civitai API key is stored as `Civitai Companion Desktop / civitai-api-key` through Windows Credential Manager.
-Non-secret state is stored as an atomic, versioned `state-v1.json` file in the per-user application local-data directory.
-Preference exports contain only the versioned `Settings` structure and are written atomically to the user's Downloads directory. Imports are limited to 1 MiB and preserve the current Start with Windows setting.
-
-No automatic migration from the extension is performed. No automatic installer, telemetry, analytics, browsing data, cookies or browser bridge is included. The only non-Civitai request is an optional, unauthenticated lookup of the latest GitHub release once at startup (Settings > Behavior), which downloads nothing.
-
-## Source availability
-
-The complete application source and dependency lockfiles are included for inspection and reproducible local builds. Development credentials, local state, build caches and user data are never included.
-
-No license has been selected yet. The source is public for transparency, but publication alone does not grant redistribution or modification rights until a license file is added.
+The optional release check reads GitHub release information at startup. Updates are installed manually. Civitai Companion is an independent desktop client.

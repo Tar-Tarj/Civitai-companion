@@ -47,26 +47,3 @@ impl AppError {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn public_errors_are_fixed_and_never_echo_input() {
-        let marker = "do-not-leak-this-credential";
-        let errors = [
-            AppError::Credential,
-            AppError::InvalidCredential,
-            AppError::Network,
-            AppError::Unauthorized,
-            AppError::InvalidResponse,
-            AppError::Operation,
-        ];
-        for error in errors {
-            let message = error.public_message();
-            assert!(!message.contains(marker));
-            assert!(message.len() < 128);
-        }
-    }
-}

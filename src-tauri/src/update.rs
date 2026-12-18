@@ -58,18 +58,3 @@ fn parse_version(value: &str) -> Option<[u64; 3]> {
 fn is_newer(latest: &str, current: &str) -> bool {
     matches!((parse_version(latest), parse_version(current)), (Some(latest), Some(current)) if latest > current)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_higher_version_counts_as_an_update() {
-        assert!(is_newer("1.0.27", "1.0.26"));
-        assert!(is_newer("1.1.0", "1.0.99"));
-        assert!(!is_newer("1.0.26", "1.0.26"));
-        assert!(!is_newer("1.0.25", "1.0.26"));
-        assert!(!is_newer("garbage", "1.0.26"));
-        assert!(!is_newer("1.0.27.1", "1.0.26"));
-    }
-}

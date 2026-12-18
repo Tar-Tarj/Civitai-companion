@@ -1,0 +1,514 @@
+import { ComboBox, ListView, LineEdit, ScrollView } from "std-widgets.slint";
+
+export struct Entry { title: string, subtitle: string, group: int, unread: bool,
+    avatar: bool, tip-frame: bool, photo: image, loaded: bool, video: bool, id: string, link: string, tip: bool, thanked: bool }
+export struct PermissionRow { label: string, description: string, granted: bool }
+export struct OptionRow { key: string, title: string, value: string }
+
+component Label inherits Text {
+    font-size: 13px;
+    color: #f4f4f5;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Action inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <string> caption;
+    in property <image> glyph;
+    in property <bool> selected;
+    in property <bool> danger;
+    out property <bool> hovered: area.has-hover;
+    callback invoked();
+    opacity: enabled ? 1 : 0.45;
+    background: area.has-hover ? (danger ? #c42b3a : #373145) : selected ? #27203d : transparent;
+    if caption != "": Label {
+        text: root.caption; horizontal-alignment: center; font-weight: 600;
+        font-size: root.danger ? 19px : root.caption == "ALL" ? 11px : 13px;
+    }
+    if caption == "" && root.glyph.width > 0: Image {
+        transform-rotation: root.hovered && root.accessible-label == "Settings" ? 45deg : 0deg;
+        animate transform-rotation {duration: 250ms;}
+        source: root.glyph; colorize: root.selected || root.hovered ? #ffffff : #b5bccb; width: 17px; height: 17px; }
+    animate background {duration: 110ms;}
+    accessible-role: button;
+    accessible-action-default => {if root.enabled {root.invoked();}}
+    FocusScope {
+        enabled: root.enabled;
+        if self.has-focus: Rectangle { border-radius: 6px; border-width: 1px; border-color: #c4b5fd; }
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.invoked(); return accept; }
+            return reject;
+        }
+    }
+    area := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => {root.invoked();} }
+}
+
+component Help inherits Label {
+    height: 46px; font-size: 12px; color: #bcbac9; wrap: word-wrap;
+}
+
+component OptionButton inherits Action {
+    height: 34px; border-radius: 7px; border-width: 1px; border-color: #434354;
+}
+
+export component Companion inherits Window {
+    title: "Civitai Companion 2";
+    icon: @image-url("../../../src-tauri/icons/32x32.png");
+    no-frame: true;
+    min-width: 430px;
+    min-height: 540px;
+    preferred-width: 430px;
+    preferred-height: 540px;
+    default-font-family: "Segoe UI";
+    background: #0b0c10;
+    in property <string> version;
+    in property <string> username;
+    in property <string> initial;
+    in property <string> followers;
+    in property <string> follower-total;
+    in property <[string]> balances;
+    // Measure at full size independently of the rendered pill to avoid layout feedback.
+    balance-width := Label {
+        visible: false; font-size: 13px; font-weight: 700;
+        text: root.balances[0] + root.balances[1] + root.balances[2];
+    }
+    private property <length> balance-font: max(9px,min(13px,floor(13 * (root.width - 180px) / max(1px,balance-width.preferred-width)) * 1px));
+    in property <string> exact;
+    in property <[string]> totals;
+    in property <[Entry]> entries;
+    in property <bool> zoomed;
+    private property <float> list-scale: root.zoomed ? 1.25 : 1;
+    out property <length> row-height: 60px * root.list-scale;
+    in property <[int]> counts;
+    in property <string> status;
+    in property <bool> local;
+    in-out property <int> filter;
+    in-out property <bool> to-tray: true;
+    in-out property <length> offset <=> feed.content-y;
+    in-out property <int> settings-page: -1;
+    private property <[string]> pages: ["Account & Security","Notifications & Sounds","Behavior","Privacy & Data","About"];
+    private property <[string]> descriptions: [
+        "API key, connection and permissions", "Windows alerts and sound groups",
+        "List zoom, polling and Windows startup", "Preferences backup and local data", "Version, privacy and build details"];
+    public function go-back() {
+        if root.confirm != "" {root.confirm = "";}
+        else if root.options && root.settings-page >= 0 {root.settings-page = -1;}
+        else {root.options = false; root.detail = "";}
+    }
+    public function return-to-feed() {
+        root.confirm = "";
+        root.notice = "";
+        root.detail = "";
+        root.options = false;
+        root.settings-page = -1;
+        if root.history { root.action("ledger","-1"); }
+    }
+    in-out property <bool> options;
+    in-out property <string> detail;
+    in-out property <Entry> selected;
+    in-out property <string> confirm;
+    in-out property <string> notice;
+    in property <[OptionRow]> choices;
+    in property <[OptionRow]> behavior;
+    in property <bool> online;
+    in property <bool> measuring;
+    in property <bool> connected;
+    in property <bool> busy-sync;
+    in property <bool> busy;
+    in property <bool> can-read;
+    in property <bool> can-thank;
+    in property <[PermissionRow]> access;
+    in property <string> message;
+    in property <string> minutes;
+    in property <image> avatar-photo;
+    in property <int> color-index: -1;
+    in property <bool> has-more;
+    in property <bool> loading;
+    in property <string> ledger-error;
+    callback action(string,string);
+    changed offset => {root.action("visible","");}
+    changed height => {root.action("visible","");}
+    changed options => {root.action("visible","");}
+    private property <bool> writable: root.online && !root.measuring;
+    private property <bool> history: root.color-index >= 0;
+    private property <bool> main-active: !root.options && root.detail == "" && root.confirm == "";
+
+    private property <[image]> icons: [
+        @image-url("../../../src/assets/icons/bell.svg"),
+        @image-url("../../../src/assets/icons/comment.svg"),
+        @image-url("../../../src/assets/icons/user.svg"),
+        @image-url("../../../src/assets/icons/reaction.svg"),
+        @image-url("../../../src/assets/icons/bolt.svg"),
+        @image-url("../../../src/assets/icons/model-grid.svg"),
+        @image-url("../../../src/assets/icons/bell.svg"),
+        @image-url("../../../src/assets/icons/sticker.svg"),
+        @image-url("../../../src/assets/icons/remix.svg"),
+        @image-url("../../../src/assets/icons/swords.svg"),
+        @image-url("../../../src/assets/icons/article.svg"),
+        @image-url("../../../src/assets/icons/collection.svg")];
+    private property <[color]> palette: [#facc15, #bdbdbd, #60a5fa, #fb7185, #f59f00, #c4b5fd, #facc15, #f4e7a1, #86efac, #d4d4d8, #d8b4fe, #99c218];
+    public function activate(item: Entry) {
+        if !root.main-active { return; }
+        if root.writable && item.link != "" {
+            if root.history {root.action("open",item.link);}
+            else {root.action("activate",item.id);}
+        } else {
+            root.selected = item;
+            root.detail = item.title + "\n\n" + item.subtitle;
+        }
+    }
+    callback choose(int);
+    callback reload(bool);
+    callback close-window();
+    callback minimize();
+    callback drag(bool);
+
+    Rectangle {
+        y: 0px; height: 36px; background: #171022;
+        Image { x: 16px; width: 18px; height: 18px; source: root.icon; }
+        Label { x: 43px; text: "Civitai Companion"; font-size: 14px; font-weight: 650; }
+        Label { x: 178px; text: root.measuring ? root.version + "  ·  READ ONLY" : root.online ? (root.busy-sync ? "SYNCING…" : root.connected ? root.version + "  ·  LIVE" : root.version + "  ·  OFFLINE") : root.local ? root.version + "  ·  LOCAL" : root.version + "  ·  DEMO"; color: #c4b5fd; font-size: 10px; font-weight: 700; }
+        TouchArea { x: 0; width: parent.width - 92px;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.drag(false); } }
+        }
+        Action { x: parent.width - 92px; width: 46px; caption: "—"; accessible-label: "Minimize"; invoked => {root.minimize();} }
+        Action { x: parent.width - 46px; width: 46px; caption: "×"; danger: true; accessible-label: "Close"; invoked => {root.close-window();} }
+    }
+    Rectangle {
+        y: 36px; height: 86px; background: @linear-gradient(100deg,#1a0f25,#110c1b);
+        Rectangle {
+            x: 12px; width: 54px; height: 54px; border-radius: 27px;
+            if root.busy-sync && root.main-active: Rectangle {
+                border-radius: 27px; border-width: 3px; border-color: #facc15;
+                opacity: 0.55 + 0.45 * Math.sin(mod(animation-tick(), 1400ms) / 1400ms * 360deg);
+            }
+            background: #22283a; border-width: 2px; border-color: root.busy-sync ? #725f17 : root.connected ? #4ade80 : #f87171; clip: true;
+            Label { text: avatar.has-hover ? "" : root.initial; horizontal-alignment: center; font-size: 21px; font-weight: 700; }
+            if !avatar.has-hover && root.avatar-photo.width > 0: Image {source: root.avatar-photo; width: 50px; height: 50px; image-fit: cover;}
+            if avatar.has-hover: Image { width: 23px; height: 23px; source: @image-url("../../../src/assets/icons/refresh.svg"); colorize: #eeeaf5; }
+            avatar := TouchArea { mouse-cursor: pointer; clicked => {root.reload(root.local);} }
+        }
+        Label {
+            x: 76px; y: 12px; height: 28px; width: pill.x - 84px;
+            text: root.username == "" ? "Not connected" : profile.has-hover ? "Go to profile →" : root.username;
+            font-size: profile.has-hover ? 13px : 17px; font-weight: 700;
+            profile := TouchArea { enabled: root.username != "" && root.writable; mouse-cursor: pointer; clicked => {root.action("profile","");} }
+        }
+        pill := Rectangle {
+            x: parent.width - self.width - 12px; y: 12px;
+            width: follow-text.preferred-width + 50px; height: 28px; border-radius: 14px; background: #352c49;
+            Image { x: 11px; width: 16px; height: 16px; source: root.icons[2]; colorize: #60a5fa; }
+            follow-text := Label { x: 32px; text: root.followers; font-weight: 650; }
+        }
+        if root.follower-total != "": Label {
+            x: 76px; y: 46px; height: 28px; width: max(0px, (balances-pill.visible ? balances-pill.x : parent.width - 4px) - 84px);
+            font-size: 14px; color: #c4b5fd;
+            text: follower-width.preferred-width <= self.width ? follower-width.text : root.follower-total;
+            accessible-label: follower-width.text;
+        }
+        follower-width := Label {
+            visible: false; font-size: 14px; text: root.follower-total + (root.follower-total == "1" ? " follower" : " followers");
+        }
+        balances-pill := Rectangle {
+            x: parent.width - self.width - 12px; y: 46px;
+            visible: root.balances[0] != "" || root.balances[1] != "" || root.balances[2] != "";
+            width: buzz.preferred-width + 22px; height: 28px; border-radius: 14px; background: #302a39;
+            buzz := HorizontalLayout {
+                x: 11px; width: self.preferred-width; spacing: 8px;
+                for amount[i] in root.balances: HorizontalLayout {
+                    spacing: amount == "" ? 0px : 3px;
+                    Image { width: amount == "" ? 0px : 14px; height: 28px; image-fit: contain; source: root.icons[4];
+                        colorize: i == 0 ? #4dabf7 : i == 1 ? #facc15 : #4ade80; }
+                    Label { text: amount; font-size: root.balance-font; font-weight: 700; }
+                }
+            }
+            buzz-hover := TouchArea { mouse-cursor: pointer; clicked => { if root.online {root.action("ledger","0");} else {root.detail = root.exact;} } }
+        }
+    }
+    for name[i] in ["ALL","Comments","Followers","Milestones","Tips","Models","Updates"]: Action {
+        visible: !root.history; x: 12px + i * 46px; y: 134px; width: 41px; height: 27px;
+        enabled: root.main-active && !root.history;
+        caption: i == 0 ? name : ""; glyph: root.icons[i]; accessible-label: name;
+        border-radius: 7px; border-width: 1px; border-color: root.filter == i ? #a78bfa : transparent;
+        selected: root.filter == i;
+        invoked => { root.choose(i); }
+        if self.hovered && root.main-active && i > 0: Rectangle {
+            y: -27px; width: hover-label.preferred-width + 16px; height: 24px; background: #403950; border-radius: 6px;
+            hover-label := Label { text: name; horizontal-alignment: center; font-size: 12px; }
+        }
+        if root.counts[i] > 0: Rectangle {
+            x: parent.width - self.width + 5px; y: 15px; width: count.preferred-width + 9px; height: 16px;
+            border-radius: 8px; border-width: 1px; border-color: #0b0c10; background: #7c3aed;
+            count := Label { text: root.counts[i] > 99 ? "99+" : root.counts[i]; horizontal-alignment: center; font-size: 9px; font-weight: 700; }
+        }
+    }
+    Action { x: root.width - 79px; y: 134px; width: 29px; height: 27px; border-radius: 7px; border-width: 1px; border-color: #424652; visible: !root.history;
+        enabled: root.main-active && root.writable && !root.busy && root.can-read && root.counts[0] > 0;
+        glyph: @image-url("../../../src/assets/icons/list-check.svg"); accessible-label: "Mark all as read"; invoked => {root.action("read-all","");} }
+    Action { x: root.width - 43px; y: 134px; width: 29px; height: 27px; border-radius: 7px; border-width: 1px; border-color: #424652; visible: !root.history;
+        enabled: root.main-active; glyph: @image-url("../../../src/assets/icons/settings.svg"); accessible-label: "Settings"; invoked => {root.settings-page = -1; root.options = true;} }
+    if root.history: Rectangle {
+        y: 127px; height: 46px;
+        Action {x: 10px; y: 0; width: 62px; height: 26px; caption: "‹ Back"; invoked => { root.action("ledger","-1"); }}
+        for name[i] in ["Blue","Yellow","Green"]: Action {
+            x: 82px + i * 82px; y: 0; width: 76px; height: 26px; border-radius: 6px; selected: root.color-index == i;
+            caption: name; invoked => {root.action("ledger",i);}
+        }
+        Action {x: parent.width - 80px; y: 0; width: 72px; height: 26px; enabled: !root.loading;
+            caption: root.loading ? "Loading…" : root.has-more ? "More" : "Refresh";
+            invoked => {root.action(root.has-more ? "more" : "retry","");}}
+        Label {x: 14px; y: 27px; height: 18px; width: parent.width - 200px; font-size: 12px; font-weight: 650;
+            color: [#4dabf7,#facc15,#4ade80][root.color-index];
+            text: ["Blue","Yellow","Green"][root.color-index] + " Buzz   ·   " + root.totals[root.color-index]; }
+        Action { x: parent.width - 182px; y: 27px; width: 172px; height: 18px; enabled: root.writable && root.main-active;
+            accessible-label: "Open Buzz Dashboard on Civitai";
+            Label {x: 0; width: 150px; text: "Previous & current month"; font-size: 12px; color: #c4b5fd; horizontal-alignment: right;}
+            Image {x: 155px; width: 14px; height: 14px; source: @image-url("../../../src/assets/icons/link.svg"); colorize: #c4b5fd;}
+            invoked => {root.action("open","https://civitai.red/user/buzz-dashboard");}
+        }
+    }
+    Rectangle {
+        x: 12px; y: 175px; width: root.width - 24px; height: root.height - 187px;
+        background: #191c23; border-radius: 10px; clip: true;
+        feed := ListView {
+            for item in root.entries: Rectangle {
+                height: root.row-height;
+                accessible-role: button;
+                accessible-label: item.title;
+                accessible-action-default => {root.activate(item);}
+                private property <bool> frame: item.loaded || item.avatar;
+                private property <length> text-x: 25px + 21px * root.list-scale;
+                private property <length> available: self.width - self.text-x - (self.frame ? 20px + 46px * root.list-scale : 18px);
+                background: row.has-hover ? (item.unread ? #352e4e : #262a34) : item.unread ? #28233b : #191c23;
+                animate background {duration: 110ms;}
+                Image { x: 14px; width: 21px * root.list-scale; height: 21px * root.list-scale; source: root.icons[item.group]; colorize: root.history ? [#4dabf7,#facc15,#4ade80][root.color-index] : root.palette[item.group]; }
+                Label { x: parent.text-x; y: 0; width: parent.available; height: 40px * root.list-scale; max-lines: 2;
+                    font-size: 14px * root.list-scale; font-weight: item.unread ? 600 : 400; color: #e8e9ed; wrap: word-wrap; text: item.title; }
+                Label { x: parent.text-x; y: 39px * root.list-scale; width: parent.available - (item.tip ? 86px : 0px); height: 18px * root.list-scale;
+                    text: item.subtitle; color: #b5b6c4; font-size: 12px * root.list-scale; }
+                if self.frame: Rectangle {
+                    x: parent.width - self.width - 14px; width: 46px * root.list-scale; height: 46px * root.list-scale; border-radius: item.avatar ? self.width / 2 : 9px;
+                    border-width: item.tip-frame ? 2px : 0px; border-color: #f59f00;
+                    Rectangle {
+                        width: 42px * root.list-scale; height: 42px * root.list-scale; border-radius: item.avatar ? self.width / 2 : 7px; clip: true; background: #252832;
+                        if item.loaded: Image { width: parent.width; height: parent.height; source: item.photo; image-fit: cover; }
+                        if !item.loaded: Image { width: 19px * root.list-scale; height: 19px * root.list-scale; source: root.icons[2]; colorize: #60a5fa; }
+                        if item.video: Label { text: "▶"; color: white; horizontal-alignment: center; font-size: 18px * root.list-scale; }
+                    }
+                }
+                if item.unread: Rectangle { x: parent.width - 12px; y: 6px; width: 6px; height: 6px; background: #a78bfa; border-radius: 3px; }
+                // Keep the rule outside the next row's rounded repaint area at fractional DPI.
+                Rectangle { y: parent.height - 2px; height: 1px; background: #30343e; }
+                FocusScope {
+                    enabled: root.main-active;
+                    if self.has-focus: Rectangle {border-width: 1px; border-color: #a78bfa;}
+                    key-pressed(e) => {
+                        if e.text == Key.Return || e.text == " " { root.activate(item); return accept; }
+                        return reject;
+                    }
+                }
+                row := TouchArea {
+                    enabled: root.main-active; mouse-cursor: pointer;
+                    clicked => {root.activate(item);}
+                }
+                if item.tip: Rectangle {
+                    x: parent.text-x + parent.available - self.width; y: 48px * root.list-scale - self.height / 2; height: 20px; width: 79px;
+                    private property <bool> allowed: root.writable && root.can-thank && !item.thanked && !root.busy;
+                    border-radius: 11px; border-width: 1px; border-color: self.allowed ? #fb7185 : #606271;
+                    background: self.allowed && thanks.has-hover ? #4d293c : transparent;
+                    Image { x: 7px; width: 11px; height: 11px; source: @image-url("../../../src/assets/icons/heart.svg"); colorize: parent.allowed ? #fb7185 : #aba6bb; }
+                    Label { x: 20px; width: 55px; text: item.thanked ? "THANKED" : "THANKS"; horizontal-alignment: center;
+                        color: parent.allowed ? #fb7185 : #aba6bb; font-size: 10px; font-weight: 700; }
+                    accessible-role: button;
+                    accessible-label: item.thanked ? "Already thanked" : "Post a thank-you comment";
+                    accessible-action-default => {if self.allowed && root.main-active {root.selected = item; root.confirm = "thanks";}}
+                    FocusScope {
+                        enabled: parent.allowed && root.main-active;
+                        if self.has-focus: Rectangle {border-radius: 11px; border-width: 1px; border-color: #fff;}
+                        key-pressed(e) => {
+                            if e.text == Key.Return || e.text == " " {
+                                if parent.allowed && root.main-active {root.selected = item; root.confirm = "thanks";}
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    thanks := TouchArea {
+                        mouse-cursor: parent.allowed ? pointer : default;
+                        clicked => { if root.main-active && parent.allowed {root.selected = item; root.confirm = "thanks";} }
+                    }
+                }
+            }
+        }
+        if root.entries.length == 0: Label { width: parent.width - 36px; wrap: word-wrap; text: root.history ? (root.loading ? "Loading…" : root.ledger-error != "" ? root.ledger-error : "No transactions") : root.busy-sync || !root.connected ? root.status : "No notifications in this view."; horizontal-alignment: center; }
+        if root.offset < -2 * root.row-height && !root.options && root.detail == "": Action { x: parent.width - 50px; y: parent.height - 50px; width: 32px; height: 32px;
+            border-radius: 16px; selected: true; glyph: @image-url("../../../src/assets/icons/arrow-up.svg"); accessible-label: "Back to top";
+            invoked => {root.offset = 0px;} }
+    }
+    if root.options || root.detail != "": Rectangle {
+        y: 36px; height: root.height - 36px; background: #101018;
+        TouchArea {}
+        Action { x: 14px; y: 14px; width: 75px; height: 30px; border-radius: 7px; selected: true; caption: "‹  Back";
+            invoked => {root.go-back();} }
+        Label { x: 104px; y: 8px; width: parent.width - 116px; height: 22px;
+            text: !root.options ? "Details" : root.settings-page < 0 ? "Settings" : root.pages[root.settings-page];
+            font-size: 16px; font-weight: 700; }
+        Label { x: 104px; y: 31px; width: parent.width - 116px; height: 18px; color: #b6b5c3; font-size: 12px;
+            text: !root.options ? "" : root.settings-page < 0 ? "Desktop preferences and security" : root.descriptions[root.settings-page]; }
+        if root.options && root.settings-page == -1: Rectangle {
+            x: 14px; y: 66px; width: parent.width - 28px; height: 330px;
+            border-radius: 10px; clip: true; background: #191c23;
+            for page[i] in root.pages: Action {
+                y: i * 66px; height: 66px; width: parent.width;
+                enabled: root.confirm == ""; accessible-label: page;
+                Label { x: 16px; y: 11px; width: parent.width - 54px; height: 21px; text: page; font-size: 14px; font-weight: 650; }
+                Label { x: 16px; y: 34px; width: parent.width - 54px; height: 19px; text: root.descriptions[i]; color: #b5b6c4; font-size: 12px; }
+                Label { x: parent.width - 30px; text: "›"; color: #c4b5fd; font-size: 21px; }
+                Rectangle { y: parent.height - 1px; height: 1px; background: #30343e; }
+                invoked => {root.settings-page = i;}
+            }
+        }
+        if root.options && root.settings-page >= 0: ScrollView {
+            y: 58px; height: parent.height - 66px; width: parent.width;
+            VerticalLayout {
+                padding: 14px; spacing: 10px;
+                if root.settings-page == 0: VerticalLayout {
+                    spacing: 10px;
+                    Label {height: 40px; text: root.status; wrap: word-wrap; color: root.connected ? #6ee7b7 : #facc15;}
+                    Help {text: "If you used 1.x, its key works here until you save a separate key for 2.0.";}
+                    HorizontalLayout { height: 34px; spacing: 6px;
+                        key := LineEdit { enabled: root.writable; placeholder-text: "Civitai API key"; input-type: password; }
+                        Action {caption: "Save key"; width: 90px; selected: true; border-radius: 6px;
+                            enabled: root.writable && !root.busy && key.text != "";
+                            invoked => {root.action("save-key",key.text);key.text = "";} }
+                    }
+                    HorizontalLayout { height: 34px; spacing: 8px;
+                        OptionButton {caption: "Test connection"; enabled: root.writable && !root.busy; invoked => {root.action("test","");}}
+                        OptionButton {caption: "Remove override"; enabled: root.writable && !root.busy; invoked => {root.confirm = "remove-key";}}
+                    }
+                    Label {height: 25px; text: "API permissions"; font-weight: 650;}
+                    for permission in root.access: Rectangle {
+                        height: 49px; background: #191c23; border-radius: 7px;
+                        Label {x: 10px; y: 4px; height: 19px; width: parent.width - 90px; text: permission.label; font-weight: 650;}
+                        Label {x: 10px; y: 24px; height: 19px; width: parent.width - 20px; font-size: 12px; color: #bcbac9; text: permission.description;}
+                        Label {x: parent.width - 78px; y: 4px; width: 68px; height: 19px; horizontal-alignment: right;
+                            text: permission.granted ? "Granted" : "Missing"; color: permission.granted ? #6ee7b7 : #fda4af; font-size: 12px; }
+                    }
+                }
+                if root.settings-page == 1: Help {text: "Muted notifications stay in the list as read, without sound or Windows alerts. Play previews your selection.";}
+                if root.settings-page == 2: HorizontalLayout {
+                    height: 38px; spacing: 6px;
+                    VerticalLayout {
+                        Label {text: "Notification & Buzz zoom"; font-weight: 600;}
+                        Label {text: "Ctrl + Numpad − / +"; color: #bcbac9; font-size: 12px;}
+                    }
+                    for value[i] in ["100","125"]: OptionButton {
+                        width: 62px; caption: value + "%"; selected: root.zoomed == (i == 1);
+                        accessible-label: "List zoom " + self.caption;
+                        border-color: self.selected ? #a78bfa : #434354;
+                        invoked => {root.action("zoom",value);}
+                    }
+                }
+                if root.settings-page == 2: Help {text: "Start with Windows opens the app in the tray. Update checks only look for new releases on GitHub.";}
+                for opt in (root.settings-page == 1 ? root.choices : root.settings-page == 2 ? root.behavior : []): HorizontalLayout {
+                    height: 31px; spacing: 6px;
+                    Label {text: opt.title; font-weight: 600;}
+                    if opt.key.ends-with("sound"): Action {width: 58px; caption: "Play"; enabled: !root.busy && opt.value != "Off" && root.writable;
+                        invoked => {root.action("play",opt.value);} }
+                    if opt.key.ends-with("sound"): ComboBox {
+                        width: 115px; enabled: root.writable && !root.busy;
+                        model: ["Off","Sound 1","Sound 2","Sound 3","Sound 4"];
+                        current-index: opt.value == "Off" ? 0 : opt.value.to-float();
+                        selected(value) => {root.action("settings",opt.key + ":" + self.current-index);}
+                    }
+                    if !opt.key.ends-with("sound"): Action {width: 78px; border-radius: 7px; border-width: 1px; border-color: #544566;
+                        selected: opt.value != "Off"; caption: opt.value; enabled: root.writable && !root.busy;
+                        invoked => {root.action("settings",opt.key);} }
+                }
+                if root.settings-page == 1: VerticalLayout {
+                    spacing: 9px;
+                    Label {text: "THANKS message"; height: 24px; font-weight: 700;}
+                    Help {text: "Posts a public comment after confirmation. SocialWrite is required. Check for previous replies from other clients.";}
+                    HorizontalLayout {height: 34px; spacing: 6px;
+                        msg := LineEdit {text: root.message; enabled: root.writable;}
+                        Action {width: 66px; caption: "Save"; selected: true; border-radius: 6px; enabled: root.writable && !root.busy;
+                            invoked => {root.action("settings","message:" + msg.text);} }
+                    }
+                    OptionButton {caption: "Mark current tips thanked locally"; enabled: root.writable && !root.busy;
+                        invoked => {root.confirm = "thanked";} }
+                }
+                if root.settings-page == 2: HorizontalLayout {
+                    height: 34px; spacing: 8px;
+                    Label {text: "Sync interval (1–60 minutes)"; }
+                    poll := LineEdit {width: 60px; text: root.minutes; enabled: root.writable;}
+                    Action {width: 70px; selected: true; border-radius: 6px; caption: "Apply"; enabled: root.writable && !root.busy;
+                        invoked => {root.action("settings","minutes:" + poll.text);}}
+                }
+                if root.settings-page == 3: VerticalLayout {
+                    spacing: 10px;
+                    Help {height: 60px; text: "Backups in Downloads exclude credentials, account details and notifications. Import preserves Start with Windows.";}
+                    for option in [{key:"export",label:"Export preferences"}, {key:"import",label:"Import preferences"},
+                        {key:"reset",label:"Reset cached data"}, {key:"remove-key",label:"Remove 2.0 key"}]: OptionButton {
+                        caption: option.label; enabled: root.writable && !root.busy;
+                        invoked => {root.confirm = option.key;}
+                    }
+                    Help {height: 60px; text: "Removing the 2.0 key reconnects to your 1.x account if its key is still available.";}
+                }
+                if root.settings-page == 4: VerticalLayout {
+                    spacing: 10px;
+                    Image {height: 64px; image-fit: contain; source: @image-url("../../../src-tauri/icons/128x128.png");}
+                    Label {height: 24px; text: "Civitai Companion"; font-weight: 700; font-size: 16px; horizontal-alignment: center;}
+                    Label {height: 20px; text: "Native   ·   " + root.version; color: #c4b5fd; horizontal-alignment: center;}
+                    OptionButton {caption: "Created by Tar_Tarj"; enabled: root.writable; invoked => {root.action("open","https://civitai.red/user/Tar_Tarj");}}
+                    OptionButton {caption: "Source code on GitHub"; enabled: root.writable; invoked => {root.action("repo","");}}
+                    OptionButton {caption: "View releases"; enabled: root.writable; invoked => {root.action("github","");}}
+                    Help {height: 70px; text: "Native Windows interface powered by Slint. No telemetry, analytics or automatic installation. Credentials stay in Windows Credential Manager.";}
+                }
+            }
+        }
+        if !root.options: Rectangle {
+            x: 18px; y: 70px; width: parent.width - 36px; height: parent.height - 84px;
+            if root.selected.loaded: Image { y: 0; width: 72px; height: 72px; source: root.selected.photo; image-fit: contain; }
+            Label { x: 0; width: parent.width; y: 85px; height: parent.height - 152px; text: root.detail; wrap: word-wrap; vertical-alignment: top; }
+            HorizontalLayout { y: parent.height - 50px; height: 35px; spacing: 7px;
+                if root.selected.link != "": Action {enabled: root.writable; caption: "Open"; selected: true; border-radius: 6px; invoked => {root.action("open",root.selected.link);}}
+                if root.selected.unread && root.can-read: Action {caption: "Mark read"; enabled: !root.busy && root.writable;
+                    invoked => {root.action("read",root.selected.id);root.detail = "";}}
+                if root.selected.tip: Action {caption: root.selected.thanked ? "Thanked" : "THANKS"; enabled: !root.selected.thanked && root.can-thank && !root.busy && root.writable;
+                    invoked => { root.confirm = "thanks"; }}
+            }
+        }
+    }
+    if root.confirm != "": Rectangle {
+        y: 36px; height: root.height - 36px; background: #101018ee;
+        TouchArea {}
+        Rectangle {width: parent.width - 56px; height: 220px; border-radius: 10px; background: #252231;
+            Label {x: 18px; y: 12px; width: parent.width - 36px; height: 138px; wrap: word-wrap;
+                text: root.confirm == "thanks" ? "Post this public THANKS comment?  " + root.message :
+                    root.confirm == "thanked" ? "Mark visible tips thanked locally without posting comments?" :
+                    root.confirm == "remove-key" ? "Delete the 2.0 key and reconnect using the 1.x key, if available?" :
+                    root.confirm == "import" ? "Replace settings from civitai-companion-preferences.json in Downloads?" :
+                    root.confirm == "export" ? "Write civitai-companion-preferences.json in Downloads, replacing any previous export?" :
+                    "Clear the local cache and sync again? Your key and THANKS history are kept."; }
+            Action {x: 18px; y: 158px; width: 124px; height: 36px; caption: "Cancel"; invoked => {root.confirm = "";} }
+            Action {x: parent.width - 145px; y: 158px; width: 124px; height: 36px; caption: "Confirm"; selected: true; border-radius: 7px;
+                invoked => {root.action(root.confirm,root.selected.id); root.confirm = ""; root.detail = "";} }
+        }
+    }
+    if buzz-hover.has-hover && root.main-active: Rectangle {
+        x: parent.width - self.width - 12px; y: 112px;
+        width: min(parent.width - 24px, max(164px, amounts.preferred-width + 24px));
+        height: amounts.preferred-height + 16px; background: #343144; border-radius: 7px;
+        amounts := Label { x: 12px; y: 8px; text: root.exact; font-size: 12px; }
+    }
+    if root.notice != "": Rectangle {
+        x: 16px; y: parent.height - 62px; width: parent.width - 32px; height: 50px; background: #463370; border-radius: 8px;
+        Label {x: 12px; width: parent.width - 24px; text: root.notice; wrap: word-wrap; }
+        TouchArea { clicked => {root.notice = "";} }
+    }
+    TouchArea { x: parent.width - 12px; y: parent.height - 12px; width: 12px; height: 12px;
+        mouse-cursor: se-resize;
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.drag(true); } }
+    }
+}

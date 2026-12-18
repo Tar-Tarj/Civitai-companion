@@ -1,0 +1,23 @@
+{
+  "productName": "Civitai Companion 2",
+  "version": "2.0.0",
+  "identifier": "com.civitaicompanion.nativepreview",
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis",
+      "msi"
+    ],
+    "icon": [
+      "../../src-tauri/icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "skip"
+      },
+      "wix": {
+        "version": "2.0.0.8"
+      }
+    }
+  }
+}

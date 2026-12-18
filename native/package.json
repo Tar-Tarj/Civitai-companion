@@ -1,0 +1,11 @@
+{
+  "name": "civitai-companion-native",
+  "version": "2.0.0",
+  "private": true,
+  "scripts": {
+    "desktop:build": "cargo build --release --locked --manifest-path src-tauri/Cargo.toml && tauri bundle --bundles nsis,msi"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.11.4"
+  }
+}
